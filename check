@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+exec "${MOSS_SR_PYTHON:-python3}" -m unittest discover -s tests -v

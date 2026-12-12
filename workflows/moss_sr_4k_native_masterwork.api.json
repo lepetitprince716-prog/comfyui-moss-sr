@@ -1,0 +1,289 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "moss_base_turbo_v1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "MOSS-Image-Base Turbo v1 (INT8 convrot)"
+    }
+  },
+  "2": {
+    "inputs": {
+      "shift": 5.0,
+      "sampling": "flow",
+      "model": ["1", 0]
+    },
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": {
+      "title": "Flow Shift (5.0)"
+    }
+  },
+  "3": {
+    "inputs": {
+      "model": ["2", 0],
+      "preset": "turbo_delta_4k"
+    },
+    "class_type": "MOSSSRDiTAccelerate",
+    "_meta": {
+      "title": "MOSS SR DiT Accelerate (Shifted-Window + Group-Delta)"
+    }
+  },
+  "4": {
+    "inputs": {
+      "clip_name": "qwen3.5_9b_bf16.safetensors",
+      "type": "moss_image"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Qwen3.5-9B Text Encoder"
+    }
+  },
+  "5": {
+    "inputs": {
+      "vae_name": "flux2-vae_small.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "FLUX.2 VAE"
+    }
+  },
+  "6": {
+    "inputs": {
+      "text": "Anime key visual of a silver-haired swordswoman in a dark navy ceremonial coat with fine gold embroidery standing on a rain-slicked harbor bridge at dusk, wind lifting her cloak as harbor lamps reflect in long amber streaks across the water, crisp ink linework, dramatic rim lighting, high-contrast theatrical anime illustration.",
+      "clip": ["4", 0]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Positive Prompt"
+    }
+  },
+  "7": {
+    "inputs": {
+      "text": "",
+      "clip": ["4", 0]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Empty Negative Prompt (CFG 1.0)"
+    }
+  },
+  "8": {
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "class_type": "EmptyFlux2LatentImage",
+    "_meta": {
+      "title": "Base 1K Latent"
+    }
+  },
+  "9": {
+    "inputs": {
+      "cfg": 1.0,
+      "model": ["2", 0],
+      "positive": ["6", 0],
+      "negative": ["7", 0]
+    },
+    "class_type": "CFGGuider",
+    "_meta": {
+      "title": "Base 1K Guider (CFG 1.0)"
+    }
+  },
+  "10": {
+    "inputs": {
+      "noise_seed": 2026121001
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "Base Seed"
+    }
+  },
+  "11": {
+    "inputs": {
+      "model": ["2", 0],
+      "scheduler": "simple",
+      "steps": 8,
+      "denoise": 1.0
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "8-Step Base Schedule"
+    }
+  },
+  "12": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "Base Sampler (euler)"
+    }
+  },
+  "13": {
+    "inputs": {
+      "noise": ["10", 0],
+      "guider": ["9", 0],
+      "sampler": ["12", 0],
+      "sigmas": ["11", 0],
+      "latent_image": ["8", 0]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Pass 1: 1K Turbo Generation"
+    }
+  },
+  "14": {
+    "inputs": {
+      "samples": ["13", 0],
+      "vae": ["5", 0]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "Decode 1K Anchor"
+    }
+  },
+  "15": {
+    "inputs": {
+      "samples": ["13", 0],
+      "vae": ["5", 0],
+      "model_name": "MOSS-Flux2-LatentSR-32ch-v1.safetensors",
+      "scale": "2x",
+      "sharpness_hff": 1.0
+    },
+    "class_type": "MOSSLatentSRUpscale",
+    "_meta": {
+      "title": "Hop 1: 32ch Latent SR (1K -> 2K)"
+    }
+  },
+  "16": {
+    "inputs": {
+      "cfg": 1.0,
+      "model": ["3", 0],
+      "positive": ["6", 0],
+      "negative": ["7", 0]
+    },
+    "class_type": "CFGGuider",
+    "_meta": {
+      "title": "Accelerated SR Guider (CFG 1.0)"
+    }
+  },
+  "17": {
+    "inputs": {
+      "consistency_weight": 0.0
+    },
+    "class_type": "MOSSFlowRK2Sampler",
+    "_meta": {
+      "title": "SR Sampler (True 2nd-Order Flow RK2)"
+    }
+  },
+  "18": {
+    "inputs": {
+      "sigmas": "0.26, 0.0867, 0.0"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "2K 2-NFE Ralston RK2 Schedule"
+    }
+  },
+  "19": {
+    "inputs": {
+      "noise": ["10", 0],
+      "guider": ["16", 0],
+      "sampler": ["17", 0],
+      "sigmas": ["18", 0],
+      "latent_image": ["15", 0]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Pass 2: 2K 2-NFE Accelerated Refinement"
+    }
+  },
+  "20": {
+    "inputs": {
+      "samples": ["19", 0],
+      "vae": ["5", 0],
+      "model_name": "MOSS-Flux2-LatentSR-32ch-v1.safetensors",
+      "scale": "2x",
+      "sharpness_hff": 0.85
+    },
+    "class_type": "MOSSLatentSRUpscale",
+    "_meta": {
+      "title": "Hop 2: 32ch Latent SR (2K -> 4K)"
+    }
+  },
+  "21": {
+    "inputs": {
+      "sigmas": "0.24, 0.08, 0.0"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "4K 2-NFE Ralston RK2 Schedule"
+    }
+  },
+  "22": {
+    "inputs": {
+      "noise": ["10", 0],
+      "guider": ["16", 0],
+      "sampler": ["17", 0],
+      "sigmas": ["21", 0],
+      "latent_image": ["20", 0]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Pass 3: Native 4K 2-NFE Accelerated Generative Refinement"
+    }
+  },
+  "23": {
+    "inputs": {
+      "samples": ["22", 0],
+      "vae": ["5", 0],
+      "mode": "fast_native_fp16",
+      "strip_rows": 256,
+      "allow_tf32": true
+    },
+    "class_type": "MOSSFastExact4KVAEDecode",
+    "_meta": {
+      "title": "Seam-Free Fast 4K FLUX.2 VAE Decode (FP16)"
+    }
+  },
+  "24": {
+    "inputs": {
+      "image": ["23", 0],
+      "mode": "normal_directional",
+      "strength": 0.40,
+      "sharpness": 0.75,
+      "spectral_balance": true,
+      "use_gpu": true
+    },
+    "class_type": "MOSSAntiRingingCAS",
+    "_meta": {
+      "title": "Anisotropic Normal Deconvolution (4K VAE MTF Restoration)"
+    }
+  },
+  "25": {
+    "inputs": {
+      "sr_image": ["24", 0],
+      "source_image": ["14", 0],
+      "radius": 16,
+      "eps": 0.025,
+      "ok_lab": false
+    },
+    "class_type": "MOSSGuidedFreqLock",
+    "_meta": {
+      "title": "Guided Frequency Lock (1K Color/Lighting Lock)"
+    }
+  },
+  "26": {
+    "inputs": {
+      "filename_prefix": "moss_sr_4k_native_masterwork",
+      "images": ["25", 0]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Native 4K Masterwork Output"
+    }
+  }
+}

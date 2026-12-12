@@ -1,0 +1,382 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "moss_base_turbo_v1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MOSS-Image-Base Turbo v1"
+    }
+  },
+  "2": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "lora_name": "your_moss_base_style_lora.safetensors",
+      "strength_model": 0.85
+    },
+    "_meta": {
+      "title": "Load MOSS-Image-Base Style / Character LoRA"
+    }
+  },
+  "3": {
+    "class_type": "ModelSamplingAuraFlow",
+    "inputs": {
+      "shift": 5.0,
+      "sampling": "flow",
+      "model": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "AuraFlow Shift 5.0 (Shared by 1K & 2K Stages)"
+    }
+  },
+  "4": {
+    "class_type": "MOSSSRDiTAccelerate",
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "preset": "turbo_delta"
+    },
+    "_meta": {
+      "title": "MOSS SR DiT Accelerate (Low-Sigma 2K Refinement)"
+    }
+  },
+  "5": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3.5_9b_bf16.safetensors",
+      "type": "moss_image"
+    },
+    "_meta": {
+      "title": "Load Qwen3.5-9B Text Encoder"
+    }
+  },
+  "6": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae_small.safetensors"
+    },
+    "_meta": {
+      "title": "Load FLUX.2 32ch VAE"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "Anime-style oil-and-watercolor painterly illustration of a light-brown-haired woman with sky-blue eyes beside a wooden field easel on a stone terrace above alpine meadows. Her right hand holds a fine brush tipped with vermilion paint while her left hand supports a pigment-layered wooden palette. She wears an embroidered linen dress under a fringed wool shawl.\n\nSlightly low medium shot placing textured canvas, brass paint tubes, and wind-bent poppies before distant pine valleys. Radiant backlit mountain dusk pours golden rim light through her hair and easel.\n\nLayered visible oil impasto and watercolor sky washes with clean anime features in amber, pine teal, and ivory.",
+      "clip": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Positive Prompt"
+    }
+  },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "",
+      "clip": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Negative Prompt (Unused at CFG 1.0)"
+    }
+  },
+  "9": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "1K Base Latent"
+    }
+  },
+  "10": {
+    "class_type": "CFGGuider",
+    "inputs": {
+      "cfg": 1.0,
+      "model": [
+        "3",
+        0
+      ],
+      "positive": [
+        "7",
+        0
+      ],
+      "negative": [
+        "8",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "1K Turbo Guider (CFG 1.0)"
+    }
+  },
+  "11": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 2026121109
+    },
+    "_meta": {
+      "title": "Noise Seed"
+    }
+  },
+  "12": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 8,
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "1K 8-Step Simple Schedule"
+    }
+  },
+  "13": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "1K Euler Sampler"
+    }
+  },
+  "14": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "11",
+        0
+      ],
+      "guider": [
+        "10",
+        0
+      ],
+      "sampler": [
+        "13",
+        0
+      ],
+      "sigmas": [
+        "12",
+        0
+      ],
+      "latent_image": [
+        "9",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "1K Turbo Generation"
+    }
+  },
+  "15": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "14",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "1K Anchor Decode"
+    }
+  },
+  "16": {
+    "class_type": "UpscaleModelLoader",
+    "inputs": {
+      "model_name": "2xHFA2k_LUDVAE_SPAN.safetensors"
+    },
+    "_meta": {
+      "title": "Load 2xHFA2k_LUDVAE_SPAN (4.5 MB)"
+    }
+  },
+  "17": {
+    "class_type": "ImageUpscaleWithModel",
+    "inputs": {
+      "upscale_model": [
+        "16",
+        0
+      ],
+      "image": [
+        "15",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "1K -> 2K Pixel Seed (2x SPAN)"
+    }
+  },
+  "18": {
+    "class_type": "MOSSFastExact4KVAEEncode",
+    "inputs": {
+      "pixels": [
+        "17",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ],
+      "mode": "fast_native_fp16",
+      "strip_rows": 256,
+      "allow_tf32": true
+    },
+    "_meta": {
+      "title": "Exact-GN 2K VAE Encode (FP16)"
+    }
+  },
+  "19": {
+    "class_type": "CFGGuider",
+    "inputs": {
+      "cfg": 1.0,
+      "model": [
+        "4",
+        0
+      ],
+      "positive": [
+        "7",
+        0
+      ],
+      "negative": [
+        "8",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "2K DiT Guider (LoRA + Accelerated)"
+    }
+  },
+  "20": {
+    "class_type": "MOSSFlowRK2Sampler",
+    "inputs": {
+      "consistency_weight": 0.0
+    },
+    "_meta": {
+      "title": "MOSS Flow RK2 2-NFE Sampler"
+    }
+  },
+  "21": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "0.26, 0.0867, 0.0"
+    },
+    "_meta": {
+      "title": "Ralston RK2 Schedule [0.26, 0.0867, 0.0]"
+    }
+  },
+  "22": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "11",
+        0
+      ],
+      "guider": [
+        "19",
+        0
+      ],
+      "sampler": [
+        "20",
+        0
+      ],
+      "sigmas": [
+        "21",
+        0
+      ],
+      "latent_image": [
+        "18",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "2K Generative Refinement (2-NFE RK2)"
+    }
+  },
+  "23": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "22",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "2K Refined Decode"
+    }
+  },
+  "24": {
+    "class_type": "ImageUpscaleWithModel",
+    "inputs": {
+      "upscale_model": [
+        "16",
+        0
+      ],
+      "image": [
+        "23",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "2K -> 4K Final Upscale (2x SPAN)"
+    }
+  },
+  "25": {
+    "class_type": "MOSSGuidedFreqLock",
+    "inputs": {
+      "sr_image": [
+        "24",
+        0
+      ],
+      "source_image": [
+        "15",
+        0
+      ],
+      "radius": 32,
+      "eps": 0.025,
+      "ok_lab": false
+    },
+    "_meta": {
+      "title": "4K Post-SPAN Guided Frequency Lock"
+    }
+  },
+  "26": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "moss_sr_4k_pixel_seeded_frontier_lora",
+      "images": [
+        "25",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save 4K LoRA Output (4096x4096)"
+    }
+  }
+}
