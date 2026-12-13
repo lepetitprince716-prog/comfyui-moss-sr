@@ -321,6 +321,38 @@ class TestDiTAccel(unittest.TestCase):
         self.assertTrue(torch.allclose(y2, x2 + expected_delta, atol=1e-5))
         self.assertEqual((cache.blocks_executed, cache.blocks_skipped), (8, 4))
 
+    def test_group_residual_delta_cache_run_scoped_and_releases_on_final_step(self):
+        torch.manual_seed(6)
+        cache = dit_accel.GroupResidualDeltaCache(start_block=2, end_block=6, reuse_from_step=1, max_sigma=0.45)
+        patcher = _DummyPatcher()
+        cache.install(patcher)
+        deltas = {i: torch.randn(1, 16, 8) * 0.1 for i in range(2, 6)}
+
+        def run_step(x0: torch.Tensor, sigma: float, sample_sigmas: torch.Tensor) -> torch.Tensor:
+            x = x0.clone()
+            for i in range(2, 6):
+                def orig(a, _i=i):
+                    a["img"].add_(deltas[_i])
+                    return {"img": a["img"]}
+                t_opts = {"sigmas": torch.tensor([sigma]), "sample_sigmas": sample_sigmas}
+                x = patcher.block_hooks[i]({"img": x, "transformer_options": t_opts}, {"original_block": orig})["img"]
+            return x
+
+        # 2-NFE run: step 0 caches, step 1 (final) reuses and releases pinned delta tensor
+        sched_2 = torch.tensor([0.24, 0.08, 0.0])
+        run_step(torch.randn(1, 16, 8), 0.24, sched_2)
+        self.assertEqual(len(cache._cached_delta), 1)
+        run_step(torch.randn(1, 16, 8), 0.08, sched_2)
+        self.assertEqual(len(cache._cached_delta), 0)
+        self.assertEqual((cache.blocks_executed, cache.blocks_skipped), (4, 4))
+
+        # 1-NFE run starting at a LOWER sigma than previous start: resets by run_token and skips caching completely
+        sched_1 = torch.tensor([0.20, 0.0])
+        run_step(torch.randn(1, 16, 8), 0.20, sched_1)
+        self.assertEqual(len(cache._cached_delta), 0)
+        self.assertEqual(len(cache._h_in), 0)
+        self.assertEqual((cache.blocks_executed, cache.blocks_skipped), (8, 4))
+
     def test_pause_malloc_graph_propagates_body_exceptions(self):
         with self.assertRaises(ValueError):
             with dit_accel._pause_comfy_malloc_graph():
@@ -360,6 +392,32 @@ class TestExactGN4KVAE(unittest.TestCase):
                 dec, z, is_packed=False, mode="exact_fp32_l3", tf32=False, strip_rows=8, q_chunk=64, fuse_area_threshold=32 * 40
             )
         self.assertLess(float((after_bf16 - ref).abs().max().item()), 2e-5)
+
+    def test_fast_native_fuses_l2_l3_at_4k_area_threshold(self):
+        torch.manual_seed(7)
+        dec = _MiniDecoder().eval()
+        z = torch.randn(1, 32, 16, 20)
+        called_direct_upsample = False
+        orig_forward = dec.up[1].upsample.forward
+
+        def _guard_upsample(*args, **kwargs):
+            nonlocal called_direct_upsample
+            called_direct_upsample = True
+            return orig_forward(*args, **kwargs)
+
+        with torch.no_grad():
+            ref = dec(z)
+        dec.up[1].upsample.forward = _guard_upsample
+        with torch.no_grad():
+            got_fused_bf16 = vae_4k.decode_comfy_fast_exact_4k(
+                dec, z, is_packed=False, mode="fast_native_bf16", tf32=False, strip_rows=8, q_chunk=64, fuse_area_threshold=32 * 40
+            )
+            got_fused_fp16_cpu = vae_4k.decode_comfy_fast_exact_4k(
+                dec, z, is_packed=False, mode="fast_native_fp16", tf32=False, strip_rows=8, q_chunk=64, fuse_area_threshold=32 * 40
+            )
+        self.assertFalse(called_direct_upsample, "fast_native_* must strip-fuse L2->L3 when output area >= fuse_area_threshold")
+        self.assertLess(float((got_fused_bf16 - ref).abs().max().item()), 5e-2)
+        self.assertLess(float((got_fused_fp16_cpu - ref).abs().max().item()), 2e-5)
 
     def test_fast_native_preserves_bn_fp32_and_handles_bf16_vae_for_exact_fp32(self):
         torch.manual_seed(8)
@@ -532,7 +590,7 @@ class TestComfyNodesSchemaAndExec(unittest.TestCase):
             spec.loader.exec_module(pkg)
             ext = asyncio.run(pkg.comfy_entrypoint())
             node_classes = asyncio.run(ext.get_node_list())
-            self.assertEqual(len(node_classes), 7)
+            self.assertEqual(len(node_classes), 8)
             ids = [cls.define_schema()["node_id"] for cls in node_classes]
             self.assertEqual(
                 ids,
@@ -544,6 +602,7 @@ class TestComfyNodesSchemaAndExec(unittest.TestCase):
                     "MOSSGuidedFreqLock",
                     "MOSSAntiRingingCAS",
                     "MOSSFlowRK2Sampler",
+                    "MOSSSeedVR2TiledUpscale",
                 ],
             )
 
@@ -725,6 +784,103 @@ class TestAntiRingingPolishAndRK2(unittest.TestCase):
             save_node = next(n for n in wf.values() if n["class_type"] == "SaveImage")
             upstream_id = save_node["inputs"]["images"][0]
             self.assertEqual(wf[upstream_id]["class_type"], "MOSSGuidedFreqLock", f"{name} must lock color post-SPAN")
+
+
+        for name in (
+            "moss_sr_4k_photo_seedvr2_tile1536.api.json",
+            "moss_sr_4k_anime_seedvr2_tile1536.api.json",
+        ):
+            wf = json.loads((wf_dir / name).read_text(encoding="utf8"))
+            types = {n["class_type"] for n in wf.values()}
+            self.assertIn("MOSSSeedVR2TiledUpscale", types)
+            tile_node = next(n for n in wf.values() if n["class_type"] == "MOSSSeedVR2TiledUpscale")
+            self.assertEqual(tile_node["inputs"]["tile_size"], 1536)
+            self.assertEqual(tile_node["inputs"]["overlap"], 256)
+            self.assertEqual(tile_node["inputs"]["color_correction"], "lab")
+            if "anime" in name:
+                self.assertIn("ImageUpscaleWithModel", types)
+                self.assertEqual(tile_node["inputs"].get("prepass_2k_mix", 0.0), 0.0)
+            else:
+                self.assertIn("ImageScaleBy", types)
+                self.assertEqual(tile_node["inputs"].get("prepass_2k_mix"), 0.5)
+
+    def test_seedvr2_tiled_coords_weights_and_blending(self) -> None:
+        import seedvr2_tiled
+
+        # Exact 3x3 grid for 4096 with tile_size=1536, overlap=256
+        self.assertEqual(seedvr2_tiled.compute_tile_coords(4096, 1536, 256), [0, 1280, 2560])
+        # Single-tile fast path when length <= tile_size
+        self.assertEqual(seedvr2_tiled.compute_tile_coords(1024, 1536, 256), [0])
+        # Portrait non-multiple aspect ratio (2560x3840)
+        self.assertEqual(seedvr2_tiled.compute_tile_coords(2560, 1536, 256), [0, 1024])
+        self.assertEqual(seedvr2_tiled.compute_tile_coords(3840, 1536, 256), [0, 1152, 2304])
+
+        # Verify positive seamless coverage on all lengths and exact partition of unity on pairwise overlaps
+        for length in (4096, 2560, 3840, 3000):
+            coords = seedvr2_tiled.compute_tile_coords(length, 1536, 256)
+            ws = seedvr2_tiled.make_1d_cosine_weights(length, coords, 1536)
+            wsum = torch.zeros(length, dtype=torch.float32)
+            for s, w in zip(coords, ws):
+                wsum[s : s + w.shape[0]] += w
+            self.assertTrue(torch.all(wsum > 0.99), f"gap in weight sum for length={length}")
+            if length != 3000:
+                self.assertTrue(torch.allclose(wsum, torch.ones_like(wsum), atol=1e-5))
+
+        # End-to-end BHWC blending: identity runner on linear ramp + odd dimensions + RGBA alpha + batch=2
+        torch.manual_seed(11)
+        x = torch.rand(2, 199, 213, 4)
+        calls: list[tuple[tuple[int, ...], int]] = []
+
+        def mock_runner(tile: torch.Tensor, tile_seed: int) -> torch.Tensor:
+            calls.append((tuple(tile.shape), tile_seed))
+            # Simulate SeedVR2PostProcessing even-dim output
+            h2 = tile.shape[1] - (tile.shape[1] % 2)
+            w2 = tile.shape[2] - (tile.shape[2] % 2)
+            return tile[:, :h2, :w2, :3].clone()
+
+        out = seedvr2_tiled.tiled_seedvr2_upscale_bhwc(x, mock_runner, seed=42, tile_size=128, overlap=32)
+        self.assertEqual(tuple(out.shape), tuple(x.shape))
+        self.assertTrue(torch.allclose(out[..., :3], x[..., :3], atol=1e-5))
+        self.assertTrue(torch.equal(out[..., 3:], x[..., 3:]))
+        # 2 frames x 2x2 tiles = 8 calls, each called with batch=1 so multi-image batches never trigger video mode
+        self.assertEqual(len(calls), 8)
+        self.assertTrue(all(shape[0] == 1 for shape, _ in calls))
+
+        # Single-tile fast path (<= tile_size) invokes runner once per frame
+        calls.clear()
+        small = torch.rand(1, 96, 112, 3)
+        out_small = seedvr2_tiled.tiled_seedvr2_upscale_bhwc(small, mock_runner, seed=7, tile_size=128, overlap=32)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(torch.allclose(out_small, small, atol=1e-6))
+
+        # Optional half-resolution prepass_2k_mix: runs 1 pre-pass per frame when max(H, W) > prepass_min_side
+        calls.clear()
+        def boost_runner(tile: torch.Tensor, tile_seed: int) -> torch.Tensor:
+            calls.append((tuple(tile.shape), tile_seed))
+            return (tile * 0.5 + 0.5).clamp(0.0, 1.0)
+
+        big = torch.full((1, 256, 256, 3), 0.2, dtype=torch.float32)
+        out_mix = seedvr2_tiled.tiled_seedvr2_upscale_bhwc(
+            big, boost_runner, seed=100, tile_size=192, overlap=64, prepass_2k_mix=0.5, prepass_min_side=128
+        )
+        # 1 half-res pre-pass (128x128) + 2x2 tiles (192x192) = 5 calls, all batch=1
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0][0], (1, 128, 128, 3))
+        self.assertNotEqual(calls[0][1], calls[1][1])
+        # Pre-pass maps 0.2 -> 0.6, 50% mix gives 0.4, main pass maps 0.4 -> 0.7
+        self.assertTrue(torch.allclose(out_mix, torch.full_like(big, 0.7), atol=1e-4))
+
+        # When max(H, W) <= prepass_min_side, prepass_2k_mix is a no-op
+        calls.clear()
+        _ = seedvr2_tiled.tiled_seedvr2_upscale_bhwc(
+            small, mock_runner, seed=7, tile_size=128, overlap=32, prepass_2k_mix=0.5
+        )
+        self.assertEqual(len(calls), 1)
+
+        with self.assertRaises(ValueError):
+            seedvr2_tiled.tiled_seedvr2_upscale_bhwc(small, mock_runner, prepass_2k_mix=1.5)
+        with self.assertRaises(ValueError):
+            seedvr2_tiled.compute_tile_coords(1024, 128, 128)
 
 
 if __name__ == "__main__":

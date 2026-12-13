@@ -1,0 +1,202 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "moss_base_turbo_v1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "MOSS-Image-Base Turbo v1 (INT8 convrot)"
+    }
+  },
+  "2": {
+    "inputs": {
+      "shift": 5.0,
+      "sampling": "flow",
+      "model": ["1", 0]
+    },
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": {
+      "title": "Flow Shift (5.0)"
+    }
+  },
+  "3": {
+    "inputs": {
+      "clip_name": "qwen3.5_9b_bf16.safetensors",
+      "type": "moss_image"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Qwen3.5-9B Text Encoder"
+    }
+  },
+  "4": {
+    "inputs": {
+      "vae_name": "flux2-vae_small.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "FLUX.2 VAE"
+    }
+  },
+  "5": {
+    "inputs": {
+      "text": "Anime key visual of a silver-haired swordswoman in a dark navy ceremonial coat with fine gold embroidery standing on a rain-slicked harbor bridge at dusk, wind lifting her cloak as harbor lamps reflect in long amber streaks across the water, crisp ink linework, dramatic rim lighting, high-contrast theatrical anime illustration.",
+      "clip": ["3", 0]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Positive Prompt (Anime / Illustration)"
+    }
+  },
+  "6": {
+    "inputs": {
+      "text": "",
+      "clip": ["3", 0]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Empty Negative Prompt (CFG 1.0)"
+    }
+  },
+  "7": {
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "class_type": "EmptyFlux2LatentImage",
+    "_meta": {
+      "title": "Base 1K Latent"
+    }
+  },
+  "8": {
+    "inputs": {
+      "cfg": 1.0,
+      "model": ["2", 0],
+      "positive": ["5", 0],
+      "negative": ["6", 0]
+    },
+    "class_type": "CFGGuider",
+    "_meta": {
+      "title": "Base 1K Guider (CFG 1.0)"
+    }
+  },
+  "9": {
+    "inputs": {
+      "noise_seed": 2026121001
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "Base Seed"
+    }
+  },
+  "10": {
+    "inputs": {
+      "model": ["2", 0],
+      "scheduler": "simple",
+      "steps": 8,
+      "denoise": 1.0
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "8-Step Base Schedule"
+    }
+  },
+  "11": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "Euler Sampler"
+    }
+  },
+  "12": {
+    "inputs": {
+      "noise": ["9", 0],
+      "guider": ["8", 0],
+      "sampler": ["11", 0],
+      "sigmas": ["10", 0],
+      "latent_image": ["7", 0]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Base 1K Sample"
+    }
+  },
+  "13": {
+    "inputs": {
+      "samples": ["12", 0],
+      "vae": ["4", 0]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "Decode Base 1K"
+    }
+  },
+  "14": {
+    "inputs": {
+      "model_name": "4xNomos2_realplksr_dysample.pth"
+    },
+    "class_type": "UpscaleModelLoader",
+    "_meta": {
+      "title": "4xNomos2 RealPLKSR-DySample (Clean Anime Line Pre-Seed)"
+    }
+  },
+  "15": {
+    "inputs": {
+      "upscale_model": ["14", 0],
+      "image": ["13", 0]
+    },
+    "class_type": "ImageUpscaleWithModel",
+    "_meta": {
+      "title": "Direct 4x Pixel Pre-Seed (1K -> 4K Anime)"
+    }
+  },
+  "16": {
+    "inputs": {
+      "unet_name": "seedvr2_3b_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "SeedVR2-3B Restoration DiT (INT8 convrot)"
+    }
+  },
+  "17": {
+    "inputs": {
+      "vae_name": "seedvr2_ema_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "SeedVR2 EMA VAE (FP16)"
+    }
+  },
+  "18": {
+    "inputs": {
+      "image": ["15", 0],
+      "model": ["16", 0],
+      "vae": ["17", 0],
+      "seed": 2026121092,
+      "tile_size": 1536,
+      "overlap": 256,
+      "color_correction": "lab",
+      "prepass_2k_mix": 0.0
+    },
+    "class_type": "MOSSSeedVR2TiledUpscale",
+    "_meta": {
+      "title": "SeedVR2-3B Tiled 4K Anime Upscale (1536px / 256px Cosine Blend)"
+    }
+  },
+  "19": {
+    "inputs": {
+      "filename_prefix": "moss_sr_4k_anime_seedvr2_tile1536",
+      "images": ["18", 0]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save 4K Anime Output"
+    }
+  }
+}

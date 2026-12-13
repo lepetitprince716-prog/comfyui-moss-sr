@@ -8,7 +8,7 @@ import torch
 from comfy_api.latest import ComfyExtension, io
 import folder_paths
 
-from . import cas_polish, dit_accel, freq_lock, latent_sr, rk2_sampler, vae_4k
+from . import cas_polish, dit_accel, freq_lock, latent_sr, rk2_sampler, seedvr2_tiled, vae_4k
 
 _LATENT_SR_CACHE: dict[tuple[str, str], tuple[latent_sr.Flux2LatentSR32, dict]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -192,6 +192,18 @@ class MOSSSRDiTAccelerate(io.ComfyNode):
         return io.NodeOutput(patched)
 
 
+def _release_vram_for_4k_vae(target_device: torch.device, needed_gb: float) -> None:
+    if target_device.type != "cuda":
+        return
+    try:
+        import comfy.model_management as mm  # type: ignore
+
+        mm.free_memory(int(needed_gb * (1024**3)), target_device)
+    except Exception:
+        pass
+    torch.cuda.empty_cache()
+
+
 class MOSSFastExact4KVAEDecode(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -231,6 +243,7 @@ class MOSSFastExact4KVAEDecode(io.ComfyNode):
         target_device = torch.device("cuda") if torch.cuda.is_available() else z.device
         prev_device = next(fsm.parameters()).device
         try:
+            _release_vram_for_4k_vae(target_device, 10.5)
             if prev_device != target_device:
                 fsm.to(device=target_device)
             fsm.eval()
@@ -246,6 +259,8 @@ class MOSSFastExact4KVAEDecode(io.ComfyNode):
         finally:
             if prev_device != target_device:
                 fsm.to(device=prev_device)
+            if target_device.type == "cuda":
+                torch.cuda.empty_cache()
         return io.NodeOutput(img)
 
 
@@ -289,6 +304,7 @@ class MOSSFastExact4KVAEEncode(io.ComfyNode):
         target_device = torch.device("cuda") if torch.cuda.is_available() else pixels.device
         prev_device = next(fsm.parameters()).device
         try:
+            _release_vram_for_4k_vae(target_device, 6.5)
             if prev_device != target_device:
                 fsm.to(device=target_device)
             fsm.eval()
@@ -305,6 +321,8 @@ class MOSSFastExact4KVAEEncode(io.ComfyNode):
         finally:
             if prev_device != target_device:
                 fsm.to(device=prev_device)
+            if target_device.type == "cuda":
+                torch.cuda.empty_cache()
         return io.NodeOutput({"samples": z})
 
 
@@ -456,6 +474,69 @@ class MOSSFlowRK2Sampler(io.ComfyNode):
         return io.NodeOutput(comfy.samplers.KSAMPLER(fn))
 
 
+class MOSSSeedVR2TiledUpscale(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="MOSSSeedVR2TiledUpscale",
+            display_name="MOSS SeedVR2 Tiled 4K Upscale (Cosine-Feathered)",
+            category="image/upscaling",
+            description=(
+                "1-step native SeedVR2 4K restoration with cosine-feathered overlapping tiles (default 1536px / 256px "
+                "overlap) for zero-seam, low-VRAM dual-domain upscaling on 12-16 GB GPUs. Feed 4x Lanczos for "
+                "photorealistic photography, or 4xNomos2_realplksr for clean anime/illustration linework."
+            ),
+            inputs=[
+                io.Image.Input("image"),
+                io.Model.Input("model"),
+                io.Vae.Input("vae"),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF, step=1),
+                io.Int.Input("tile_size", default=1536, min=512, max=4096, step=64),
+                io.Int.Input("overlap", default=256, min=64, max=512, step=32),
+                io.Combo.Input(
+                    "color_correction",
+                    options=list(seedvr2_tiled.VALID_COLOR_CORRECTIONS),
+                    default="lab",
+                ),
+                io.Float.Input(
+                    "prepass_2k_mix",
+                    default=0.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.05,
+                    optional=True,
+                    tooltip="Optional half-resolution SeedVR2 pre-pass blend before 4K tiling (0.0 = fast 1-pass; 0.5 = sharper photorealistic eyes/lashes without 2-stage over-smoothing).",
+                ),
+            ],
+            outputs=[io.Image.Output()],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        image: torch.Tensor,
+        model,
+        vae,
+        seed: int = 0,
+        tile_size: int = 1536,
+        overlap: int = 256,
+        color_correction: str = "lab",
+        prepass_2k_mix: float = 0.0,
+    ) -> io.NodeOutput:
+        runner = seedvr2_tiled.make_comfy_seedvr2_tile_runner(
+            model, vae, color_correction=color_correction
+        )
+        out = seedvr2_tiled.tiled_seedvr2_upscale_bhwc(
+            image,
+            runner,
+            seed=int(seed),
+            tile_size=int(tile_size),
+            overlap=int(overlap),
+            prepass_2k_mix=float(prepass_2k_mix),
+        )
+        return io.NodeOutput(out)
+
+
 class MOSSSuperResolutionExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         return [
@@ -466,6 +547,7 @@ class MOSSSuperResolutionExtension(ComfyExtension):
             MOSSGuidedFreqLock,
             MOSSAntiRingingCAS,
             MOSSFlowRK2Sampler,
+            MOSSSeedVR2TiledUpscale,
         ]
 
 

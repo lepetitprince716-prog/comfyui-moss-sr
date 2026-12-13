@@ -145,6 +145,46 @@ def _fused_upsample_and_first_resblock(
             s = F.pad(s, (0, 0, top, bot))
         return F.conv2d(s, w1, b1, padding=(0, 1))
 
+    if conv_dtype in (torch.float16, torch.bfloat16):
+        h_buf = torch.empty((b, c_out, h, w), device=x_low.device, dtype=conv_dtype)
+        count2, mean2, m2_2 = 0, None, None
+        for a in range(0, h, strip_rows):
+            b_end = min(h, a + strip_rows)
+            hs = compute_h_strip(a, b_end)
+            h_buf[:, :, a:b_end, :].copy_(hs)
+            count2, mean2, m2_2 = _welford_update(count2, mean2, m2_2, hs, block.norm2.num_groups)
+            del hs
+        m2, is2 = _finalize_gn(count2, mean2, m2_2, block.norm2.eps, b, block.norm2.num_groups)
+
+        out = torch.empty((b, c_out, h, w), device=x_low.device, dtype=conv_dtype)
+        for a in range(0, h, strip_rows):
+            b_end = min(h, a + strip_rows)
+            lo_h, hi_h = max(0, a - 1), min(h, b_end + 1)
+            hs = _apply_gn_strip(h_buf[:, :, lo_h:hi_h, :], m2, is2, block.norm2, silu=True, out_dtype=conv_dtype)
+            top, bot = max(0, 1 - a), max(0, b_end + 1 - h)
+            if top or bot:
+                hs = F.pad(hs, (0, 0, top, bot))
+            delta = F.conv2d(hs, w2, b2, padding=(0, 1))
+            del hs
+            if has_sc:
+                if spad == 0:
+                    u_sc = _upsample_strip(x_low, up_module, a, b_end, out_dtype=conv_dtype)
+                    skip = F.conv2d(u_sc, ws, bs)
+                else:
+                    slo, shi = max(0, a - spad), min(h, b_end + spad)
+                    u_sc = _upsample_strip(x_low, up_module, slo, shi, out_dtype=conv_dtype)
+                    st, sb = max(0, spad - a), max(0, b_end + spad - h)
+                    if st or sb:
+                        u_sc = F.pad(u_sc, (0, 0, st, sb))
+                    skip = F.conv2d(u_sc, ws, bs, padding=(0, spad))
+                del u_sc
+            else:
+                skip = _upsample_strip(x_low, up_module, a, b_end, out_dtype=conv_dtype)
+            out[:, :, a:b_end, :].copy_(skip + delta)
+            del skip, delta
+        del h_buf
+        return out
+
     count2, mean2, m2_2 = 0, None, None
     for a in range(0, h, strip_rows):
         b_end = min(h, a + strip_rows)
@@ -323,19 +363,26 @@ def _downsample_strip(x: Tensor, ds_module: nn.Module, strip_rows: int = 256, co
     return out
 
 
-def _resblock_fp16conv_fp32gn_zero_replay(x: Tensor, block: nn.Module, strip_rows: int = 256) -> Tensor:
+def _resblock_fp16conv_fp32gn_zero_replay(
+    x: Tensor,
+    block: nn.Module,
+    strip_rows: int = 256,
+    conv_dtype: torch.dtype = torch.float16,
+) -> Tensor:
     b, _, h, w = x.shape
     c_out = block.out_channels
-    w1, b1 = block.conv1.weight.half(), (block.conv1.bias.half() if block.conv1.bias is not None else None)
-    w2, b2 = block.conv2.weight.half(), (block.conv2.bias.half() if block.conv2.bias is not None else None)
+    w1 = block.conv1.weight.to(conv_dtype)
+    b1 = block.conv1.bias.to(conv_dtype) if block.conv1.bias is not None else None
+    w2 = block.conv2.weight.to(conv_dtype)
+    b2 = block.conv2.bias.to(conv_dtype) if block.conv2.bias is not None else None
 
     m1, is1 = _global_gn_stats_tensor(x, block.norm1.num_groups, block.norm1.eps, strip_rows)
-    h_buf = torch.empty((b, c_out, h, w), device=x.device, dtype=torch.float16)
+    h_buf = torch.empty((b, c_out, h, w), device=x.device, dtype=conv_dtype)
 
     for a in range(0, h, strip_rows):
         b_end = min(h, a + strip_rows)
         lo, hi = max(0, a - 1), min(h, b_end + 1)
-        s = _apply_gn_strip(x[:, :, lo:hi, :], m1, is1, block.norm1, silu=True, out_dtype=torch.float16)
+        s = _apply_gn_strip(x[:, :, lo:hi, :], m1, is1, block.norm1, silu=True, out_dtype=conv_dtype)
         top, bot = max(0, 1 - a), max(0, b_end + 1 - h)
         if top or bot:
             s = F.pad(s, (0, 0, top, bot))
@@ -347,7 +394,7 @@ def _resblock_fp16conv_fp32gn_zero_replay(x: Tensor, block: nn.Module, strip_row
     for a in range(0, h, strip_rows):
         b_end = min(h, a + strip_rows)
         lo, hi = max(0, a - 1), min(h, b_end + 1)
-        s = _apply_gn_strip(h_buf[:, :, lo:hi, :], m2, is2, block.norm2, silu=True, out_dtype=torch.float16)
+        s = _apply_gn_strip(h_buf[:, :, lo:hi, :], m2, is2, block.norm2, silu=True, out_dtype=conv_dtype)
         top, bot = max(0, 1 - a), max(0, b_end + 1 - h)
         if top or bot:
             s = F.pad(s, (0, 0, top, bot))
@@ -417,8 +464,8 @@ def decode_comfy_fast_exact_4k(
     """Seam-free 4K decode for FLUX.2 AutoencoderKL (returns raw [-1, 1] BCHW float32).
 
     Modes:
-      - `fast_native_fp16`: Single-pass native FP16 decoder (zero tiling, zero seams, ~6.6 GiB peak at 4K).
-      - `fast_native_bf16`: Single-pass native BF16 decoder (FP32 exponent range, zero overflow, ~6.6 GiB at 4K).
+      - `fast_native_fp16`: Strip-fused FP16 conv + exact FP32 Welford GroupNorm (zero seams; ~9.9 GiB alloc / 11.8 GiB reserved on 96-ch `flux2-vae_small`, ~13.2 GiB alloc / 15.8 GiB reserved on 128-ch `flux2-vae` at 4K).
+      - `fast_native_bf16`: Strip-fused BF16 conv + exact FP32 Welford GroupNorm (FP32 exponent range, zero overflow).
       - `exact_fp32_l3`: Exact-GN strip-fused FP32 decoder (bit-exact vs full FP32 without 12 GiB peak).
       - `fp16conv_fp32gn_l3`: Strip-fused FP16 conv + exact FP32 Welford GroupNorm (~7.2 GiB peak at 4K).
     """
@@ -444,36 +491,21 @@ def decode_comfy_fast_exact_4k(
 
     if mode in ("fast_native_fp16", "fast_native_bf16"):
         if z.device.type == "cuda":
-            target_dt = torch.bfloat16 if mode == "fast_native_bf16" else torch.float16
+            cast_dt = conv_dt = torch.bfloat16 if mode == "fast_native_bf16" else torch.float16
         else:
-            target_dt = torch.bfloat16 if mode == "fast_native_bf16" else torch.float32
-        with _cast_modules_lossless(decode_mods, target_dt), _tf32_scope(z.device, tf32):
-            h = z.to(dtype=target_dt)
-            if post_quant_conv is not None and not isinstance(post_quant_conv, nn.Identity):
-                h = post_quant_conv(h)
-            h = decoder.conv_in(h)
-            h = decoder.mid.block_1(h)
-            h = _chunked_mid_attention(h, decoder.mid.attn_1, q_chunk=q_chunk)
-            h = decoder.mid.block_2(h)
-            for i_level in reversed(range(len(decoder.up))):
-                level = decoder.up[i_level]
-                for i_block, block in enumerate(level.block):
-                    h = block(h)
-                    if len(level.attn):
-                        h = _chunked_mid_attention(h, level.attn[i_block], q_chunk=q_chunk)
-                if hasattr(level, "upsample"):
-                    h = level.upsample(h)
-            h = F.silu(decoder.norm_out(h), inplace=True)
-            rgb = decoder.conv_out(h).float()
-            return rgb.tanh_() if getattr(decoder, "tanh_out", False) else rgb
+            cast_dt = conv_dt = torch.bfloat16 if mode == "fast_native_bf16" else torch.float32
+        out_conv_dt = conv_dt
+    else:
+        cast_dt = torch.float32
+        conv_dt = torch.float16 if (mode == "fp16conv_fp32gn_l3" and z.device.type == "cuda") else torch.float32
+        out_conv_dt = torch.float32
 
-    conv_dt = torch.float16 if (mode == "fp16conv_fp32gn_l3" and z.device.type == "cuda") else torch.float32
-
-    with _cast_modules_lossless(decode_mods, torch.float32), _tf32_scope(z.device, tf32):
-        if post_quant_conv is not None and not isinstance(post_quant_conv, nn.Identity):
-            z = post_quant_conv(z)
-        h = decoder.conv_in(z)
+    with _cast_modules_lossless(decode_mods, cast_dt), _tf32_scope(z.device, tf32):
+        h = z.to(dtype=cast_dt)
         del z
+        if post_quant_conv is not None and not isinstance(post_quant_conv, nn.Identity):
+            h = post_quant_conv(h)
+        h = decoder.conv_in(h)
         h = decoder.mid.block_1(h)
         h = _chunked_mid_attention(h, decoder.mid.attn_1, q_chunk=q_chunk)
         h = decoder.mid.block_2(h)
@@ -514,7 +546,7 @@ def decode_comfy_fast_exact_4k(
                     if conv_dt == torch.float32:
                         h = _resblock_exact_fp32_strip_inplace(h, block, strip_rows=strip_rows)
                     else:
-                        h = _resblock_fp16conv_fp32gn_zero_replay(h, block, strip_rows=strip_rows)
+                        h = _resblock_fp16conv_fp32gn_zero_replay(h, block, strip_rows=strip_rows, conv_dtype=conv_dt)
                 if hasattr(level, "upsample"):
                     if i_level > 0:
                         pending_up = level.upsample
@@ -523,14 +555,14 @@ def decode_comfy_fast_exact_4k(
 
         if h.shape[-2] * h.shape[-1] >= fuse_area_threshold:
             mo, iso = _global_gn_stats_tensor(h, decoder.norm_out.num_groups, decoder.norm_out.eps, strip_rows)
-            wo = decoder.conv_out.weight.float()
-            bo = decoder.conv_out.bias.float() if decoder.conv_out.bias is not None else None
+            wo = decoder.conv_out.weight.to(out_conv_dt)
+            bo = decoder.conv_out.bias.to(out_conv_dt) if decoder.conv_out.bias is not None else None
             b, _, hh, ww = h.shape
             rgb = torch.empty((b, wo.shape[0], hh, ww), device=h.device, dtype=torch.float32)
             for a in range(0, hh, strip_rows):
                 b_end = min(hh, a + strip_rows)
                 lo, hi = max(0, a - 1), min(hh, b_end + 1)
-                s = _apply_gn_strip(h[:, :, lo:hi, :], mo, iso, decoder.norm_out, silu=True)
+                s = _apply_gn_strip(h[:, :, lo:hi, :], mo, iso, decoder.norm_out, silu=True, out_dtype=out_conv_dt)
                 top, bot = max(0, 1 - a), max(0, b_end + 1 - hh)
                 if top or bot:
                     s = F.pad(s, (0, 0, top, bot))
@@ -540,7 +572,7 @@ def decode_comfy_fast_exact_4k(
             return rgb.tanh_() if getattr(decoder, "tanh_out", False) else rgb
 
         h = F.silu(decoder.norm_out(h), inplace=True)
-        rgb = decoder.conv_out(h)
+        rgb = decoder.conv_out(h).float()
         return rgb.tanh_() if getattr(decoder, "tanh_out", False) else rgb
 
 

@@ -283,6 +283,7 @@ class GroupResidualDeltaCache:
     def reset(self) -> None:
         self._step_index = -1
         self._last_sigma: float | None = None
+        self._run_token: int | None = None
         self._cached_shape: tuple[int, ...] | None = None
         self._h_in: dict[tuple[int, ...], Tensor] = {}
         self._cached_delta: dict[tuple[int, ...], Tensor] = {}
@@ -293,10 +294,21 @@ class GroupResidualDeltaCache:
         for i in range(self.start_block, self.end_block):
             model_patcher.set_model_patch_replace(self._make_hook(i), "dit", "single_block", i)
 
+    @staticmethod
+    def _is_final_step(sample_sigmas, cur_sigma: float) -> bool:
+        if sample_sigmas is None or not hasattr(sample_sigmas, "numel") or sample_sigmas.numel() < 2:
+            return False
+        pos = sample_sigmas.flatten()
+        pos = pos[pos > 0]
+        if pos.numel() == 0:
+            return False
+        return abs(cur_sigma - float(pos.min().item())) <= 1e-6
+
     def _make_hook(self, block_idx: int):
         def hook(block_args: dict, extra: dict):
             t_opts = block_args.get("transformer_options") or {}
             sigmas = t_opts.get("sigmas")
+            sample_sigmas = t_opts.get("sample_sigmas")
             cur_sigma = float(sigmas.flatten()[0].item()) if sigmas is not None else -1.0
             cond_key = tuple(t_opts.get("cond_or_uncond", (0,)))
             img = block_args["img"]
@@ -305,19 +317,24 @@ class GroupResidualDeltaCache:
                 self.blocks_executed += 1
                 return extra["original_block"](block_args)
 
+            run_token = id(sample_sigmas) if sample_sigmas is not None else None
+            is_last_step = self._is_final_step(sample_sigmas, cur_sigma)
+
             if block_idx == self.start_block:
                 shape = tuple(img.shape)
-                # Reset automatically on a new sampling run (sigma jumped upward or shape changed).
-                if (
+                new_run = (
                     self._last_sigma is None
                     or cur_sigma > self._last_sigma + 1e-7
                     or (self._cached_shape is not None and self._cached_shape != shape)
-                ):
+                    or (run_token is not None and self._run_token is not None and run_token != self._run_token)
+                )
+                if new_run:
                     with _pause_comfy_malloc_graph():
                         self._h_in.clear()
                         self._cached_delta.clear()
                     self._step_index = 0
                     self._last_sigma = cur_sigma
+                    self._run_token = run_token
                     self._cached_shape = shape
                 elif abs(cur_sigma - self._last_sigma) > 1e-7:
                     self._step_index += 1
@@ -340,9 +357,13 @@ class GroupResidualDeltaCache:
                         img.add_(delta)
                     else:
                         img.add_(delta, alpha=self.delta_scale)
+                if is_last_step and block_idx == self.end_block - 1:
+                    with _pause_comfy_malloc_graph():
+                        self._cached_delta.pop(cond_key, None)
+                        self._h_in.pop(cond_key, None)
                 return {"img": img}
 
-            if block_idx == self.start_block:
+            if block_idx == self.start_block and not is_last_step:
                 with _pause_comfy_malloc_graph():
                     self._h_in[cond_key] = img.detach().clone()
 
@@ -352,7 +373,8 @@ class GroupResidualDeltaCache:
             if block_idx == self.end_block - 1 and cond_key in self._h_in:
                 with _pause_comfy_malloc_graph():
                     h_in = self._h_in.pop(cond_key)
-                    self._cached_delta[cond_key] = (out["img"].detach() - h_in).to(dtype=torch.bfloat16)
+                    if not is_last_step:
+                        self._cached_delta[cond_key] = (out["img"].detach() - h_in).to(dtype=torch.bfloat16)
             return out
 
         return hook
