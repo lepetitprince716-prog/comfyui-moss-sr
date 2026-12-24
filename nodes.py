@@ -482,9 +482,8 @@ class MOSSSeedVR2TiledUpscale(io.ComfyNode):
             display_name="MOSS SeedVR2 Tiled 4K Upscale (Cosine-Feathered)",
             category="image/upscaling",
             description=(
-                "1-step native SeedVR2 4K restoration with cosine-feathered overlapping tiles (default 1536px / 256px "
-                "overlap) for zero-seam, low-VRAM dual-domain upscaling on 12-16 GB GPUs. Feed 4x Lanczos for "
-                "photorealistic photography, or 4xNomos2_realplksr for clean anime/illustration linework."
+                "Restores detail with SeedVR2 in overlapping tiles (default 1536 px with 256 px overlap). "
+                "Enlarge the picture first: 4x Lanczos for photos, 4xNomos2_realplksr for anime and illustration."
             ),
             inputs=[
                 io.Image.Input("image"),
